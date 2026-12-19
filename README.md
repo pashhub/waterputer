@@ -2,9 +2,11 @@
 
 A tablet-friendly recreation of the Waterputer pipe puzzle, built with Muse.
 
-Water pours in from the top into a grid of boxes joined by pipe pieces.
-Rotate and rearrange the pieces so water reaches and fills every box
-before leaked water pooling at the bottom rises to the top.
+Water pours from spouts over each column into a grid of boxes joined by
+pipe pieces — each top-row box fills straight from its column's spout,
+and a blocked spout spills into the flood. Rotate and rearrange the
+pieces so water reaches and fills every box before leaked water pooling
+at the bottom rises to the top.
 
 ## ▶ Play now
 

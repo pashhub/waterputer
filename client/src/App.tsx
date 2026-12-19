@@ -5,9 +5,11 @@ import { api } from "./api";
 
 // ---------------------------------------------------------------------------
 // Waterputer — an original pipe-puzzle recreation.
-// Water pours from a spout at the top into a grid of tanks. Each tank has a
-// pipe piece with 1-4 openings. Tap to rotate, swipe to swap with a neighbour,
-// or spin a whole 2x2 block. Fill every tank before leaked water floods in.
+// Water pours from spouts over every column into a grid of tanks: each
+// top-row tank fills directly if its top opening faces its spout, and a
+// blocked spout spills into the flood pool. Each tank has a pipe piece with
+// 1-4 openings. Tap to rotate, swipe to swap with a neighbour, or spin a
+// whole 2x2 block. Fill every tank before leaked water floods in.
 // ---------------------------------------------------------------------------
 
 // Directions: 0=N 1=E 2=S 3=W. A mask has bit (1<<dir) for each opening.
@@ -42,14 +44,16 @@ function levelConfig(level: number): LevelConfig {
     [6, 6], [6, 7], [7, 7], [7, 8], [8, 8],
   ];
   const [cols = 8, rows = 8] = sizes[Math.min(level - 1, sizes.length - 1)] ?? [8, 8];
-  // Pool is 0-100. Level 1: 0.35%/s per leak, so two constant leaks flood
-  // in ~2.4 minutes (one leak ~4.8 min, three ~1.6 min). Later levels rise faster.
-  return { cols, rows, leakRate: Math.min(0.35 + (level - 1) * 0.09, 1.0) };
+  // Pool is 0-100. Water pours over every column, so a scrambled board shows
+  // several leaks at once (level 1 averages ~4 effective leaks) and bigger
+  // boards show more. The per-leak rate therefore shrinks as columns are
+  // added, keeping the starting flood time around 2-3 minutes on level 1
+  // and gradually tighter on later levels.
+  return { cols, rows, leakRate: (0.55 / cols) * (1 + (level - 1) * 0.04) };
 }
 
 interface Board {
   pieces: Piece[];
-  entryCol: number;
   cols: number;
   rows: number;
 }
@@ -112,8 +116,12 @@ function generateBoard(level: number): Board {
     }
   }
 
-  const entryCol = Math.floor(Math.random() * cols);
-  solution[idx(0, entryCol)] = (solution[idx(0, entryCol)] ?? 0) | 1; // north opening for the spout
+  // A spout pours over every column, so every top-row tank gets a north
+  // opening in the solution: each one can fill straight from its spout, and
+  // the spanning tree carries water from there to the rest of the board.
+  for (let c = 0; c < cols; c++) {
+    solution[idx(0, c)] = (solution[idx(0, c)] ?? 0) | 1;
+  }
 
   // Scramble rotations until the board is clearly unsolved.
   let pieces: Piece[] = [];
@@ -125,61 +133,69 @@ function generateBoard(level: number): Board {
       baseMask: mask,
       rot: Math.floor(Math.random() * 4),
     }));
-    const flow = computeFlow(pieces, cols, rows, entryCol);
+    const flow = computeFlow(pieces, cols, rows);
     const misaligned = pieces.filter((p) => maskOf(p) !== (solution[p.id] ?? 0)).length;
     if (flow.reachable.size < n && misaligned >= Math.ceil(n * 0.45)) break;
   }
 
-  return { pieces, entryCol, cols, rows };
+  return { pieces, cols, rows };
 }
 
 interface Flow {
   reachable: Set<number>; // piece ids water can reach
   depth: Map<number, number>;
   leaks: Array<{ pieceId: number; dir: number }>;
-  sourceLeak: boolean;
+  blockedCols: number[]; // columns whose spout pours onto a closed top opening
 }
 
-function computeFlow(pieces: Piece[], cols: number, rows: number, entryCol: number): Flow {
+function computeFlow(pieces: Piece[], cols: number, rows: number): Flow {
   const grid = new Map<string, Piece>();
   for (const p of pieces) grid.set(`${p.r},${p.c}`, p);
   const reachable = new Set<number>();
   const depth = new Map<number, number>();
   const leaks: Array<{ pieceId: number; dir: number }> = [];
+  const blockedCols: number[] = [];
 
-  const entry = grid.get(`0,${entryCol}`);
-  const sourceLeak = !entry || (maskOf(entry) & 1) === 0;
-  if (entry && !sourceLeak) {
-    const queue: Piece[] = [entry];
-    reachable.add(entry.id);
-    depth.set(entry.id, 0);
-    while (queue.length > 0) {
-      const cur = queue.shift();
-      if (!cur) break;
-      const mask = maskOf(cur);
-      for (let d = 0; d < 4; d++) {
-        if ((mask & (1 << d)) === 0) continue;
-        const nr = cur.r + (DR[d] ?? 0);
-        const nc = cur.c + (DC[d] ?? 0);
-        if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) {
-          if (!(cur.r === 0 && cur.c === entryCol && d === 0)) {
-            leaks.push({ pieceId: cur.id, dir: d });
-          }
-          continue;
-        }
-        const next = grid.get(`${nr},${nc}`);
-        if (!next) continue;
-        if ((maskOf(next) & (1 << ((d + 2) % 4))) === 0) {
+  // A spout pours over every column: each top-row tank with its top opening
+  // open is a water source; a closed top means that spout spills.
+  const queue: Piece[] = [];
+  for (let c = 0; c < cols; c++) {
+    const top = grid.get(`0,${c}`);
+    if (top && (maskOf(top) & 1) !== 0) {
+      reachable.add(top.id);
+      depth.set(top.id, 0);
+      queue.push(top);
+    } else {
+      blockedCols.push(c);
+    }
+  }
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (!cur) break;
+    const mask = maskOf(cur);
+    for (let d = 0; d < 4; d++) {
+      if ((mask & (1 << d)) === 0) continue;
+      const nr = cur.r + (DR[d] ?? 0);
+      const nc = cur.c + (DC[d] ?? 0);
+      if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) {
+        // A top-row north opening is fed by its spout, not a leak.
+        if (!(cur.r === 0 && d === 0)) {
           leaks.push({ pieceId: cur.id, dir: d });
-        } else if (!reachable.has(next.id)) {
-          reachable.add(next.id);
-          depth.set(next.id, (depth.get(cur.id) ?? 0) + 1);
-          queue.push(next);
         }
+        continue;
+      }
+      const next = grid.get(`${nr},${nc}`);
+      if (!next) continue;
+      if ((maskOf(next) & (1 << ((d + 2) % 4))) === 0) {
+        leaks.push({ pieceId: cur.id, dir: d });
+      } else if (!reachable.has(next.id)) {
+        reachable.add(next.id);
+        depth.set(next.id, (depth.get(cur.id) ?? 0) + 1);
+        queue.push(next);
       }
     }
   }
-  return { reachable, depth, leaks, sourceLeak };
+  return { reachable, depth, leaks, blockedCols };
 }
 
 // --- tiny synth for tap / splash / win sounds ------------------------------
@@ -329,7 +345,7 @@ export function App() {
   }, [progressQuery.data, initial]);
 
   const flow = useMemo(
-    () => computeFlow(board.pieces, board.cols, board.rows, board.entryCol),
+    () => computeFlow(board.pieces, board.cols, board.rows),
     [board],
   );
   const flowRef = useRef(flow);
@@ -347,7 +363,10 @@ export function App() {
 
   const total = board.cols * board.rows;
   const filledCount = board.pieces.filter((p) => (sim.fill[p.id] ?? 0) >= 0.999).length;
-  const leakCount = flow.sourceLeak ? flow.leaks.length + 1 : flow.leaks.length;
+  const leakCount = flow.leaks.length + flow.blockedCols.length;
+  // The inflow is split across the column spouts, so each blocked spout
+  // spills only its share (1/cols) of a full leak into the pool.
+  const effectiveLeaks = flow.leaks.length + flow.blockedCols.length / board.cols;
 
   const startLevel = useCallback((lvl: number, scoreBase: number) => {
     setLevel(lvl);
@@ -428,7 +447,7 @@ export function App() {
             if (cur > 0) fill[p.id] = Math.max(0, cur - step * 1.3);
           }
         }
-        const leaksNow = f.leaks.length + (f.sourceLeak ? 1 : 0);
+        const leaksNow = f.leaks.length + f.blockedCols.length / b.cols;
         const pool = optionsRef.current.noFlood
           ? prev.pool
           : Math.min(100, prev.pool + leaksNow * levelConfig(levelRef.current).leakRate * optionsRef.current.speed * step);
@@ -594,6 +613,11 @@ export function App() {
   const btnPrimary =
     "rounded-xl px-5 py-3 text-base font-extrabold bg-[var(--accent)] text-[var(--on-accent)] active:scale-95 transition-transform shadow-lg";
 
+  // One spout per column, scaled down as columns get narrower.
+  const spoutW = Math.min(54, (boardPx.w / board.cols) * 0.92);
+  const spoutH = (spoutW * 40) / 54;
+  const streamH = Math.max(10, 54 - spoutH);
+
   return (
     <div className="flex h-dvh-safe flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       <SafeAreaTopScrim backgroundColor="var(--bg)" />
@@ -608,7 +632,9 @@ export function App() {
           <span>{fmtTime(sim.elapsed)}</span>
           {phase === "playing" && (
             <span className={leakCount > 0 ? "font-bold text-[#e05244]" : "font-bold text-emerald-600"}>
-              {leakCount > 0 ? `💧 ${leakCount} leak${leakCount > 1 ? "s" : ""}` : "Sealed ✓"}
+              {leakCount > 0
+                ? `💧 ${leakCount} leak${leakCount > 1 ? "s" : ""}${flow.blockedCols.length > 0 ? ` · ${flow.blockedCols.length} spout${flow.blockedCols.length > 1 ? "s" : ""} blocked` : ""}`
+                : "Sealed ✓"}
             </span>
           )}
         </div>
@@ -623,7 +649,7 @@ export function App() {
                 {options.noFlood
                   ? "leaks won't flood the board"
                   : leakCount > 0
-                    ? `~${fmtTime((100 - sim.pool) / (leakCount * levelConfig(level).leakRate * options.speed))} to flood at this leak rate`
+                    ? `~${fmtTime((100 - sim.pool) / (effectiveLeaks * levelConfig(level).leakRate * options.speed))} to flood at this leak rate`
                     : "not rising — no leaks"}
               </span>
             )}
@@ -637,7 +663,7 @@ export function App() {
         </div>
         <p className="mx-auto mt-1 max-w-3xl text-center text-xs text-[var(--dim)] sm:text-sm" role="status">
           {phase === "ready" &&
-            `Level ${level}: ${board.cols}×${board.rows} tanks. Tap, swipe and spin to plan — water starts when you press Start flow.`}
+            `Level ${level}: ${board.cols}×${board.rows} tanks, a spout over every column. Tap, swipe and spin to plan — water starts when you press Start flow.`}
           {phase === "playing" &&
             (spinMode
               ? "2×2 spin on: tap a block to spin it, swipe right/down for clockwise, left/up for counter-clockwise."
@@ -652,35 +678,51 @@ export function App() {
       {/* Board */}
       <main ref={fillRef} className="relative flex min-h-0 flex-1 items-start justify-center px-2">
         <div className="relative" style={{ width: boardPx.w, height: boardPx.h + 54 }}>
-          {/* Spout */}
-          <div
-            className="absolute top-0 z-20 flex flex-col items-center"
-            style={{
-              left: `${((board.entryCol + 0.5) / board.cols) * 100}%`,
-              transform: "translateX(-50%)",
-              height: 54,
-            }}
-            aria-hidden="true"
-          >
-            <svg width="54" height="40" viewBox="0 0 54 40">
-              <rect x="21" y="0" width="12" height="30" fill="#d99a3d" stroke="#8a5a1e" strokeWidth="2" />
-              <rect x="25" y="0" width="4" height="30" fill="#8a5a1e" opacity="0.55" />
-              <circle cx="27" cy="13" r="10" fill="none" stroke="#b57a28" strokeWidth="4" />
-              <line x1="17" y1="13" x2="37" y2="13" stroke="#b57a28" strokeWidth="3.5" />
-              <line x1="27" y1="3" x2="27" y2="23" stroke="#b57a28" strokeWidth="3.5" />
-              <rect x="14" y="29" width="26" height="7" rx="3" fill="#b57a28" stroke="#8a5a1e" strokeWidth="2" />
-              <rect x="21" y="35" width="12" height="5" fill="#8a5a1e" />
-            </svg>
-            {(phase === "playing" || phase === "paused") && (
-              <svg width="14" height="14" viewBox="0 0 14 14">
-                <line
-                  x1="7" y1="0" x2="7" y2="14"
-                  stroke={flow.sourceLeak ? "#e05244" : "#22b8e6"}
-                  strokeWidth="6" strokeLinecap="round" strokeDasharray="7 7"
-                  style={{ animation: phase === "playing" ? "stream-flow 0.35s linear infinite" : "none" }}
-                />
-              </svg>
-            )}
+          {/* Spouts — one pouring over each column, fed by a supply pipe */}
+          <div className="absolute inset-x-0 top-0 z-20" style={{ height: 54 }} aria-hidden="true">
+            <div
+              className="absolute rounded-full border-2 border-[#8a5a1e] bg-[#d99a3d]"
+              style={{
+                top: 2,
+                height: Math.max(7, spoutH * 0.24),
+                left: `${50 / board.cols}%`,
+                right: `${50 / board.cols}%`,
+              }}
+            />
+            <div className="absolute inset-0 flex">
+              {Array.from({ length: board.cols }, (_, c) => {
+                const blocked = flow.blockedCols.includes(c);
+                return (
+                  <div key={c} className="flex flex-1 flex-col items-center">
+                    <svg width={spoutW} height={spoutH} viewBox="0 0 54 40">
+                      <rect x="21" y="0" width="12" height="30" fill="#d99a3d" stroke="#8a5a1e" strokeWidth="2" />
+                      <rect x="25" y="0" width="4" height="30" fill="#8a5a1e" opacity="0.55" />
+                      <circle cx="27" cy="13" r="10" fill="none" stroke="#b57a28" strokeWidth="4" />
+                      <line x1="17" y1="13" x2="37" y2="13" stroke="#b57a28" strokeWidth="3.5" />
+                      <line x1="27" y1="3" x2="27" y2="23" stroke="#b57a28" strokeWidth="3.5" />
+                      <rect x="14" y="29" width="26" height="7" rx="3" fill="#b57a28" stroke="#8a5a1e" strokeWidth="2" />
+                      <rect x="21" y="35" width="12" height="5" fill="#8a5a1e" />
+                    </svg>
+                    {(phase === "playing" || phase === "paused") && (
+                      <svg width="14" height={streamH} viewBox={`0 0 14 ${streamH}`}>
+                        <line
+                          x1="7" y1="0" x2="7" y2={streamH}
+                          stroke={blocked ? "#e05244" : "#22b8e6"}
+                          strokeWidth="6" strokeLinecap="round" strokeDasharray="7 7"
+                          style={{ animation: phase === "playing" ? "stream-flow 0.35s linear infinite" : "none" }}
+                        />
+                        {blocked && (
+                          <>
+                            <circle cx="2.5" cy={streamH - 2} r="2.2" fill="#ff8a7a" />
+                            <circle cx="11.5" cy={streamH - 2} r="2.2" fill="#ff8a7a" />
+                          </>
+                        )}
+                      </svg>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
           </div>
 
           {/* Grid */}
@@ -699,7 +741,7 @@ export function App() {
                 <button
                   key={piece.id}
                   type="button"
-                  aria-label={`Tank row ${piece.r + 1} column ${piece.c + 1}, pipe openings ${openings.map((d) => DIR_NAME[d]).join(", ") || "none"}${fill >= 0.999 ? ", full" : fill > 0 ? ", filling" : ""}. Tap to rotate, swipe to swap.`}
+                  aria-label={`Tank row ${piece.r + 1} column ${piece.c + 1}${piece.r === 0 ? ", under a spout" : ""}, pipe openings ${openings.map((d) => DIR_NAME[d]).join(", ") || "none"}${fill >= 0.999 ? ", full" : fill > 0 ? ", filling" : ""}. Tap to rotate, swipe to swap.`}
                   className="absolute block p-0 outline-none focus-visible:ring-4 focus-visible:ring-[#22b8e6]"
                   style={{
                     left: `${(piece.c / board.cols) * 100}%`,
@@ -845,9 +887,12 @@ export function App() {
             <div className="min-h-0 overflow-y-auto pr-1">
             <h2 className="text-xl font-extrabold sm:text-2xl">How to play</h2>
             <p className="mt-1.5 text-[13px] leading-snug sm:text-sm sm:leading-relaxed">
-              Water pours from the spout at the top. Route it so <strong>every tank
-              fills</strong>. Openings that lead nowhere leak, and the pool rises —
-              if it reaches the top, the board floods!
+              Water pours from spouts <strong>over every column</strong>. Each top-row
+              tank fills straight from its spout when its top opening faces up —
+              turn it away and that spout spills (red stream) into the pool.
+              Route the water so <strong>every tank fills</strong>. Openings that
+              lead nowhere leak, and the pool rises — if it reaches the top, the
+              board floods!
             </p>
             <ul className="mt-2 space-y-1.5 text-[13px] leading-snug sm:space-y-2.5 sm:text-sm sm:leading-relaxed">
               <li>👆 <strong>Tap</strong> a piece to rotate it a quarter-turn clockwise.</li>
