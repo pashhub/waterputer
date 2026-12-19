@@ -44,6 +44,14 @@ You can also just download `index.html` by itself and open it in any
 browser — it plays fully offline. Progress (level, score, high score) is
 saved in the browser's local storage.
 
+## Levels
+
+Levels get harder as you go: boards grow (level 1 is 3×4, up to 8×9),
+the flood rises faster, and pieces start more scrambled. The **☰ Levels**
+menu lists levels 1–20, all unlocked — tap any level to play it right
+away without passing the earlier ones. Jumping around keeps your saved
+progress and best score.
+
 ## Controls
 
 - Tap a pipe piece to rotate it

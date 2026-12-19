@@ -39,17 +39,22 @@ interface LevelConfig {
 }
 
 function levelConfig(level: number): LevelConfig {
+  // Boards grow a step earlier than they used to: with a spout over every
+  // column filling the top row directly, the old sizes felt too easy.
+  // Level 1 stays 3x4 so the first game is still welcoming.
   const sizes: Array<[number, number]> = [
-    [3, 4], [4, 4], [4, 5], [5, 5], [5, 6],
-    [6, 6], [6, 7], [7, 7], [7, 8], [8, 8],
+    [3, 4], [4, 5], [5, 5], [5, 6], [6, 6],
+    [6, 7], [7, 7], [7, 8], [8, 8], [8, 9],
   ];
-  const [cols = 8, rows = 8] = sizes[Math.min(level - 1, sizes.length - 1)] ?? [8, 8];
+  const [cols = 8, rows = 9] = sizes[Math.min(level - 1, sizes.length - 1)] ?? [8, 9];
   // Pool is 0-100. Water pours over every column, so a scrambled board shows
-  // several leaks at once (level 1 averages ~4 effective leaks) and bigger
+  // several leaks at once (level 1 averages ~3.8 effective leaks) and bigger
   // boards show more. The per-leak rate therefore shrinks as columns are
-  // added, keeping the starting flood time around 2-3 minutes on level 1
-  // and gradually tighter on later levels.
-  return { cols, rows, leakRate: (0.55 / cols) * (1 + (level - 1) * 0.04) };
+  // added, keeping the starting flood time around 2 minutes on level 1 at
+  // Normal speed and tightening by ~7% per level (capped at level 15 so
+  // endless play stays winnable rather than brutal).
+  const levelSteps = Math.min(level - 1, 14);
+  return { cols, rows, leakRate: (0.65 / cols) * (1 + levelSteps * 0.07) };
 }
 
 interface Board {
@@ -101,7 +106,9 @@ function generateBoard(level: number): Board {
   }
 
   // A few extra loop connections on higher levels (more ways to solve).
-  const loopChance = Math.min(0.03 + level * 0.012, 0.15);
+  // Kept sparser than before so pieces have fewer alternate routes and
+  // more dead ends to work around.
+  const loopChance = Math.min(0.01 + level * 0.008, 0.09);
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       for (const d of [1, 2]) {
@@ -123,9 +130,12 @@ function generateBoard(level: number): Board {
     solution[idx(0, c)] = (solution[idx(0, c)] ?? 0) | 1;
   }
 
-  // Scramble rotations until the board is clearly unsolved.
+  // Scramble rotations until the board is clearly unsolved: at least 60%
+  // of pieces turned away from their solution orientation (was 45%), and
+  // no more than about two-thirds of tanks already reachable, so a lucky
+  // near-solved board doesn't slip through.
   let pieces: Piece[] = [];
-  for (let attempt = 0; attempt < 60; attempt++) {
+  for (let attempt = 0; attempt < 80; attempt++) {
     pieces = solution.map((mask, i) => ({
       id: i,
       r: Math.floor(i / cols),
@@ -135,7 +145,10 @@ function generateBoard(level: number): Board {
     }));
     const flow = computeFlow(pieces, cols, rows);
     const misaligned = pieces.filter((p) => maskOf(p) !== (solution[p.id] ?? 0)).length;
-    if (flow.reachable.size < n && misaligned >= Math.ceil(n * 0.45)) break;
+    if (
+      flow.reachable.size <= Math.ceil(n * 0.65) &&
+      misaligned >= Math.ceil(n * 0.6)
+    ) break;
   }
 
   return { pieces, cols, rows };
@@ -278,6 +291,8 @@ export function App() {
   const [bonus, setBonus] = useState(0);
   const [options, setOptions] = useState<GameOptions>(loadOptions);
   const [showOptions, setShowOptions] = useState(false);
+  const [showLevels, setShowLevels] = useState(false);
+  const levelsWasPlayingRef = useRef(false);
   const optionsRef = useRef(options);
   optionsRef.current = options;
   const wasPlayingRef = useRef(false);
@@ -380,6 +395,32 @@ export function App() {
     setBonus(0);
   }, []);
 
+  // Levels menu: every level is unlocked. Opening it pauses a game in
+  // progress; closing without picking resumes. Picking a level just
+  // starts it — nothing is saved until that level is won or flooded, and
+  // even then the furthest progress/high score are kept (see finishWin /
+  // finishOver), so jumping around never erases progress.
+  const openLevels = () => {
+    levelsWasPlayingRef.current = phaseRef.current === "playing";
+    if (levelsWasPlayingRef.current) setPhase("paused");
+    setShowLevels(true);
+  };
+  const closeLevels = () => {
+    setShowLevels(false);
+    if (levelsWasPlayingRef.current) {
+      levelsWasPlayingRef.current = false;
+      setPhase("playing");
+    }
+  };
+  const pickLevel = (lvl: number) => {
+    levelsWasPlayingRef.current = false;
+    setShowLevels(false);
+    // After a win the bonus is already banked in score; otherwise restart
+    // scoring from the level's starting score so partial tank points from
+    // an abandoned attempt don't carry over.
+    startLevel(lvl, phaseRef.current === "won" ? scoreRef.current : scoreAtStart.current);
+  };
+
   const finishWin = useCallback(() => {
     const lvl = levelRef.current;
     const s = simRef.current;
@@ -398,7 +439,10 @@ export function App() {
     setScore(next);
     setHighScore(newHi);
     setBestLevel(newBest);
-    persist({ level: lvl + 1, score: next, highScore: newHi, bestLevel: newBest });
+    // Persist the furthest level reached, not just lvl + 1: winning a
+    // lower level picked from the Levels menu must not move the saved
+    // resume point backwards.
+    persist({ level: newBest, score: next, highScore: newHi, bestLevel: newBest });
   }, [persist]);
 
   const finishOver = useCallback(() => {
@@ -406,11 +450,15 @@ export function App() {
     if (soundRef.current) { blip(196, 0.3, "triangle", 0.07); setTimeout(() => blip(147, 0.4, "triangle", 0.07), 200); }
     const newHi = Math.max(highRef.current, scoreRef.current);
     setHighScore(newHi);
+    // Same guard as winning: flooding on a level picked from the menu
+    // keeps the furthest saved level instead of rewinding progress.
+    const furthest = Math.max(bestRef.current, levelRef.current);
+    setBestLevel(furthest);
     persist({
-      level: levelRef.current,
+      level: furthest,
       score: scoreAtStart.current,
       highScore: newHi,
-      bestLevel: Math.max(bestRef.current, levelRef.current),
+      bestLevel: furthest,
     });
   }, [persist]);
 
@@ -836,23 +884,11 @@ export function App() {
       <footer className="px-3 pb-safe pt-2 sm:px-5">
         <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-center gap-2 pb-2">
           {phase === "ready" && (
-            <>
-              {bestLevel > 1 && (
-                <span className="flex items-center gap-1">
-                  <button type="button" className={btn} aria-label="Previous level"
-                    disabled={level <= 1}
-                    onClick={() => startLevel(level - 1, scoreAtStart.current)}>−</button>
-                  <span className="text-xs font-bold">Level</span>
-                  <button type="button" className={btn} aria-label="Next unlocked level"
-                    disabled={level >= bestLevel}
-                    onClick={() => startLevel(level + 1, scoreAtStart.current)}>+</button>
-                </span>
-              )}
-              <button type="button" className={btnPrimary} onClick={() => { setPhase("playing"); if (soundOn) blip(440, 0.1); }}>
-                💧 Start flow
-              </button>
-            </>
+            <button type="button" className={btnPrimary} onClick={() => { setPhase("playing"); if (soundOn) blip(440, 0.1); }}>
+              💧 Start flow
+            </button>
           )}
+          <button type="button" className={btn} onClick={openLevels}>☰ Levels</button>
           {phase === "playing" && (
             <button type="button" className={btnPrimary} onClick={() => setPhase("paused")}>⏸ Pause</button>
           )}
@@ -899,7 +935,8 @@ export function App() {
               <li>✋ <strong>Hold</strong> a piece to rotate it back counter-clockwise.</li>
               <li>👉 <strong>Swipe</strong> a piece up, down, left or right to swap it with the neighbour in that direction.</li>
               <li>⟳ <strong>2×2 spin:</strong> with the toggle on, tap a tank to spin its 2×2 block (hold or swipe left/up to spin back).</li>
-              <li>💧 A red drip marks a leak. Seal leaks before the pool floods. The flood bar shows your time left — fewer leaks, slower rise. Level 1 gives roughly 2–3 minutes of constant leaking; later levels are faster. Adjust in ⚙ Options.</li>
+              <li>💧 A red drip marks a leak. Seal leaks before the pool floods. The flood bar shows your time left — fewer leaks, slower rise. Level 1 gives roughly 2 minutes of constant leaking; later levels have bigger boards and rise faster. Adjust in ⚙ Options.</li>
+              <li>☰ <strong>Levels:</strong> every level is unlocked — open the Levels menu and tap any level to play it right away, without passing the earlier ones. Jumping around never erases your saved progress or best score.</li>
               <li>🏆 Each tank scores 10, plus a bonus for a low pool and fast time. Level and best score are saved.</li>
             </ul>
             <p className="mt-2 text-[13px] leading-snug text-[var(--dim)] sm:text-sm">
@@ -908,6 +945,54 @@ export function App() {
             </div>
             <button type="button" className={`${btnPrimary} mt-4 w-full shrink-0`} onClick={closeHow}>
               Got it — let&apos;s play
+            </button>
+          </div>
+        </div>
+      )}
+      {/* Levels menu — all levels unlocked, tap to play any of them */}
+      {showLevels && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 pt-4 pb-safe" role="dialog" aria-modal="true" aria-label="Choose a level">
+          <div className="flex max-h-[92dvh] w-full max-w-md flex-col rounded-3xl bg-[var(--surface)] p-5 text-[var(--text)] shadow-2xl">
+            <div className="min-h-0 overflow-y-auto pr-1">
+              <h2 className="text-2xl font-extrabold">Levels</h2>
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                Every level is unlocked — tap one to play it straight away, no need
+                to pass the earlier ones. Your saved progress and best score stay put.
+              </p>
+              <div className="mt-4 grid grid-cols-4 gap-2 sm:gap-3">
+                {Array.from({ length: 20 }, (_, i) => i + 1).map((lvl) => {
+                  const cfg = levelConfig(lvl);
+                  const isCurrent = lvl === level;
+                  return (
+                    <button
+                      key={lvl}
+                      type="button"
+                      aria-label={`Play level ${lvl}, ${cfg.cols} by ${cfg.rows} tanks${isCurrent ? ", current level" : ""}`}
+                      aria-current={isCurrent ? "true" : undefined}
+                      className={`flex min-h-16 flex-col items-center justify-center rounded-2xl border-2 px-1 py-2 active:scale-95 transition-transform sm:min-h-20 ${
+                        isCurrent
+                          ? "border-[#8a5a1e] bg-[#d99a3d] text-[#2e1c05]"
+                          : "border-[var(--border)] bg-[var(--surface)]"
+                      }`}
+                      onClick={() => pickLevel(lvl)}
+                    >
+                      <span className="text-2xl font-extrabold leading-none">{lvl}</span>
+                      <span className={`mt-1 text-xs font-bold ${isCurrent ? "" : "text-[var(--dim)]"}`}>
+                        {cfg.cols}×{cfg.rows}
+                      </span>
+                      {isCurrent && <span className="text-[11px] font-bold">playing</span>}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-3 text-sm text-[var(--dim)]">
+                Boards grow up to 8×9 and the water rises faster each level.
+                Winning level 20 carries on to 21 and beyond.
+                {bestLevel > 1 && <> Furthest reached so far: level {bestLevel}.</>}
+              </p>
+            </div>
+            <button type="button" className={`${btnPrimary} mt-4 w-full shrink-0`} onClick={closeLevels}>
+              {levelsWasPlayingRef.current ? "Back to the game" : "Close"}
             </button>
           </div>
         </div>
@@ -963,8 +1048,9 @@ export function App() {
                 <span>0.25× slower</span><span>2.5× faster</span>
               </div>
               <p className="mt-2 text-sm text-[var(--dim)]">
-                At Normal on level 1, constant leaking floods in roughly 2–3 minutes.
-                Relaxed doubles that; Fast nearly halves it. Later levels rise faster.
+                At Normal on level 1, constant leaking floods in roughly 2 minutes.
+                Relaxed doubles that; Fast nearly halves it. Later levels have bigger
+                boards and rise faster.
               </p>
               <button
                 type="button"
