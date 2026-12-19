@@ -6,6 +6,42 @@ Water pours in from the top into a grid of boxes joined by pipe pieces.
 Rotate and rearrange the pieces so water reaches and fills every box
 before leaked water pooling at the bottom rises to the top.
 
+## ▶ Play now
+
+**https://pashhub.github.io/waterputer/**
+
+That link works once GitHub Pages is switched on for this repo (one time,
+about 30 seconds):
+
+1. Open this repo on GitHub → **Settings** → **Pages**
+2. Under "Build and deployment", set **Source** to **Deploy from a branch**
+3. Pick branch **main** and folder **/ (root)**, then **Save**
+
+Wait a minute, then open the link above — on a tablet, add it to the home
+screen for a full-screen game. The game is a single self-contained
+`index.html`, so it also works offline after the first load.
+
+## Launch it locally from the code
+
+No build step and no server needed — the whole game is in `index.html`:
+
+```sh
+git clone https://github.com/pashhub/waterputer.git
+cd waterputer
+open index.html        # macOS; on Linux use xdg-open, on Windows just double-click it
+```
+
+Or serve it (nicer on a tablet on the same Wi-Fi):
+
+```sh
+python3 -m http.server 8000
+# then open http://localhost:8000/  (or http://<this-computer's-IP>:8000/ on the tablet)
+```
+
+You can also just download `index.html` by itself and open it in any
+browser — it plays fully offline. Progress (level, score, high score) is
+saved in the browser's local storage.
+
 ## Controls
 
 - Tap a pipe piece to rotate it
@@ -20,8 +56,19 @@ before leaked water pooling at the bottom rises to the top.
 
 ## Source layout
 
-- `client/` — the game UI (TypeScript/React)
-- `server/` — saved game progress actions
+- `index.html` — the standalone playable game (everything inline)
+- `client/` — the game UI source (TypeScript/React)
+- `server/` — saved game progress actions (Muse runtime)
 - `drizzle/` — database migrations for saved progress
+- `scripts/build-standalone.mjs` — rebuilds `index.html` from `client/`
+  with Bun, shimming the Muse server save to browser local storage:
+  `bun scripts/build-standalone.mjs` (needs the client dependencies in
+  `node_modules`; set `DEPS_DIR` if they live elsewhere)
+
+Note: the full `client/` + `server/` source runs inside the Muse space
+runtime (it depends on `@hatch/space-sdk`, which isn't on npm, so a plain
+`bun install` outside Muse will fail). For playing anywhere else, use
+`index.html` as above — same game, progress saved in the browser instead
+of on the server.
 
 This repository contains the app source only; no saved game data is included.
